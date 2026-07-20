@@ -227,6 +227,13 @@ def get_game_margins(
     single row, keeping the winning side's positive margin. The `MARGIN`
     column is therefore the absolute final point difference (>= 1; NBA games
     cannot end tied). `seasons` may be a single season or a list of them.
+
+    Games that were scheduled but never played are dropped. They show up in the
+    league log as all-zero rows with a null W/L; across the last twenty seasons
+    the only one is 2012-13's BOS/IND game of 2013-04-16, cancelled after the
+    Boston Marathon bombing. Left in, it becomes a phantom margin of 0, which
+    silently poisons any model whose support starts at 1 -- the geometric and
+    the shifted negative binomial both return a log-likelihood of -inf.
     """
     if isinstance(seasons, (int, str)):
         seasons = [seasons]
@@ -234,6 +241,7 @@ def get_game_margins(
     frames = []
     for season in seasons:
         games = get_league_game_log(season, season_type, refresh=refresh)
+        games = games[games["WL"].notna() & (games["MIN"].fillna(0) > 0)]
         # One row per game: the winner's margin is the positive PLUS_MINUS.
         margins = (
             games.groupby("GAME_ID")
