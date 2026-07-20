@@ -185,6 +185,150 @@ def thinning_check(attempts, makes) -> dict[str, float]:
     }
 
 
+# ---------------------------------------------------------------------------
+# Final-margin models
+#
+# Game margins are a different animal from the count stats above: they are
+# integers >= 1 (an NBA game cannot end tied) with an interior mode near 6 and a
+# long right tail. Every candidate here is therefore scored as a PMF on k >= 1 --
+# continuous distributions are discretized onto that grid and renormalized -- so
+# all of them are evaluated on exactly the same observations and their AICs are
+# directly comparable.
+# ---------------------------------------------------------------------------
+
+MARGIN_FLOOR = 1
+
+
+class MarginFit(NamedTuple):
+    """A distribution fit to final margins, as a PMF on the integers k >= 1."""
+
+    name: str
+    dist: object  # a scipy.stats distribution
+    params: tuple
+    loglik: float
+    n_params: int
+    kind: str  # 'continuous' (discretized), 'shifted', or 'discrete'
+
+    @property
+    def aic(self) -> float:
+        return aic(self.loglik, self.n_params)
+
+    def pmf(self, k):
+        """P(X=k) on the integers k >= MARGIN_FLOOR."""
+        k = np.asarray(k)
+        if self.kind == "continuous":
+            return _discretized_pmf(self.dist, k, self.params)
+        if self.kind == "shifted":
+            return self.dist.pmf(k - MARGIN_FLOOR, *self.params)
+        return self.dist.pmf(k, *self.params)
+
+    def expected(self, k, n):
+        """Expected number of games at each margin in `k` out of `n` games."""
+        return self.pmf(k) * n
+
+
+def fit_margin_models(x) -> list[MarginFit]:
+    """Fit every candidate margin distribution to `x`, best (lowest) AIC first.
+
+    Ranks the candidates against each other; it does not establish that the
+    winner is *correct*. Pair it with `chi_square_gof`, which asks the separate
+    question of whether the winner is compatible with the data at all.
+    """
+    x = np.asarray(x)
+    mean, sd = x.mean(), x.std(ddof=1)
+
+    fits = [
+        # shape > 1 gives an interior mode and a tail decaying faster than
+        # exponential -- the stretched exponential exp(-(x/lambda)^c).
+        _fit_continuous("Weibull", stats.weibull_min, x,
+                        [np.log(1.3), np.log(mean)],
+                        lambda t: (np.exp(t[0]), 0, np.exp(t[1]))),
+        _fit_continuous("Gamma", stats.gamma, x,
+                        [np.log(2), np.log(mean / 2)],
+                        lambda t: (np.exp(t[0]), 0, np.exp(t[1]))),
+        _fit_continuous("Lognormal", stats.lognorm, x,
+                        [np.log(mean), np.log(0.7)],
+                        lambda t: (np.exp(t[1]), 0, np.exp(t[0]))),
+        # The naive null: if two team scores are normal, the margin between them
+        # is a folded normal, and a half-normal if the two are evenly matched.
+        _fit_continuous("HalfNormal", stats.halfnorm, x,
+                        [np.log(mean * 1.25)],
+                        lambda t: (0, np.exp(t[0]))),
+        _fit_continuous("FoldedNormal", stats.foldnorm, x,
+                        [np.log(0.3), np.log(sd)],
+                        lambda t: (np.exp(t[0]), 0, np.exp(t[1]))),
+        # Memoryless reference: a straight line on a semi-log plot, no mode.
+        _fit_continuous("Exponential", stats.expon, x,
+                        [np.log(mean)],
+                        lambda t: (0, np.exp(t[0]))),
+        _fit_nbinom_shifted(x),
+        _fit_geometric(x),
+    ]
+    return sorted(fits, key=lambda f: f.aic)
+
+
+def chi_square_gof(fit: MarginFit, x, min_expected: float = 5.0) -> dict[str, float]:
+    """Pearson chi-square goodness of fit for a MarginFit.
+
+    Unlike AIC, this is an absolute test: a small p-value means the model is
+    incompatible with the data regardless of how it ranked against the others.
+    Bins whose expected count falls below `min_expected` are pooled into a
+    single tail bin so the chi-square approximation stays valid.
+    """
+    x = np.asarray(x)
+    n = len(x)
+    grid = np.arange(MARGIN_FLOOR, x.max() + 1)
+    observed = np.bincount(x, minlength=int(x.max()) + 1)[MARGIN_FLOOR:]
+    expected = fit.expected(grid, n)
+
+    keep = expected >= min_expected
+    obs = np.append(observed[keep].astype(float), observed[~keep].sum())
+    exp = np.append(expected[keep], expected[~keep].sum())
+
+    chi2 = float((((obs - exp) ** 2) / exp).sum())
+    dof = len(obs) - 1 - fit.n_params
+    return {"chi2": chi2, "dof": dof, "p": float(stats.chi2.sf(chi2, dof))}
+
+
+def _discretized_pmf(dist, k, params):
+    """P(X=k) for a continuous dist discretized onto integers >= MARGIN_FLOOR."""
+    k = np.asarray(k, dtype=float)
+    mass = dist.cdf(k + 0.5, *params) - dist.cdf(k - 0.5, *params)
+    # Renormalize over the supported range: no game ends with a margin of 0.
+    norm = dist.sf(MARGIN_FLOOR - 0.5, *params)
+    return mass / max(float(norm), 1e-300)
+
+
+def _fit_continuous(name, dist, x, start, unpack) -> MarginFit:
+    """MLE for a discretized continuous distribution.
+
+    Optimized in log space so the search cannot leave the parameter domain;
+    `unpack` maps the free parameters onto the distribution's argument tuple.
+    """
+    def nll(theta):
+        pmf = _discretized_pmf(dist, x, unpack(theta))
+        return -np.log(np.clip(pmf, 1e-300, None)).sum()
+
+    res = optimize.minimize(
+        nll, start, method="Nelder-Mead",
+        options={"maxiter": 20000, "fatol": 1e-10, "xatol": 1e-8},
+    )
+    return MarginFit(name, dist, unpack(res.x), float(-res.fun), len(start), "continuous")
+
+
+def _fit_nbinom_shifted(x) -> MarginFit:
+    """Negative binomial shifted onto k >= MARGIN_FLOOR."""
+    fit = fit_nbinom(np.asarray(x) - MARGIN_FLOOR)
+    return MarginFit("NegBinom", stats.nbinom, (fit.r, fit.p), fit.loglik, 2, "shifted")
+
+
+def _fit_geometric(x) -> MarginFit:
+    """Geometric, whose natural support already starts at 1. MLE is 1/mean."""
+    x = np.asarray(x)
+    p = 1 / x.mean()
+    return MarginFit("Geometric", stats.geom, (p,), float(stats.geom.logpmf(x, p).sum()), 1, "discrete")
+
+
 def _expit(z):
     return 1 / (1 + np.exp(-z))
 
