@@ -234,6 +234,10 @@ def get_game_margins(
     Boston Marathon bombing. Left in, it becomes a phantom margin of 0, which
     silently poisons any model whose support starts at 1 -- the geometric and
     the shifted negative binomial both return a log-likelihood of -inf.
+
+    Note the test is W/L and points, deliberately not minutes: MIN is zero for
+    every row before roughly 1970, so filtering on it would silently discard the
+    entire early history rather than one cancelled game.
     """
     if isinstance(seasons, (int, str)):
         seasons = [seasons]
@@ -241,7 +245,7 @@ def get_game_margins(
     frames = []
     for season in seasons:
         games = get_league_game_log(season, season_type, refresh=refresh)
-        games = games[games["WL"].notna() & (games["MIN"].fillna(0) > 0)]
+        games = games[games["WL"].notna() & (games["PTS"] > 0)]
         # One row per game: the winner's margin is the positive PLUS_MINUS.
         margins = (
             games.groupby("GAME_ID")
